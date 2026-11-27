@@ -70,7 +70,7 @@ how it works:
 
 environment:
   EMBEDDINGGEMMA_HOME        skill installation directory
-  EMBEDDINGGEMMA_BACKEND     torch (default), onnx, anemll
+  EMBEDDINGGEMMA_BACKEND     auto (default), anemll, torch, onnx
   EMBEDDINGGEMMA_IDLE_SEC    daemon idle unload, default 900
   TRUNCATE_DIM               embedding dimension, default 512
   (see 'code-search search --help' and 'code-search index --help' for the rest)

@@ -183,7 +183,8 @@ async def _embed(npz_path: str, out_path: str) -> dict:
         }
         result = await State.fn(inputs=feed)
         first = next(iter(result))
-        outs.append(result[first].numpy()[0])  # drop the batch dim -> [768]
+        outs.append(np.array(result[first].numpy()[0], dtype=np.float16, copy=True))  # drop the batch dim -> [768]
+        del feed, result
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     arr = np.stack(outs, axis=0)
     out = Path(out_path)

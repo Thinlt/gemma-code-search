@@ -262,10 +262,8 @@ def resolve_dtype(device: str):
 
 def resolve_backend() -> str:
     """EMBEDDINGGEMMA_BACKEND=auto (default) | anemll | torch | onnx.
-    auto = anemll when the Core AI bundle is present and passes its probe,
-    else torch. anemll = the ANE package (fails hard if the bundle is absent).
-    onnx = int8 CPU bundle: measured on M2 Pro it is slower than torch fp32
-    MPS; it earns its keep on CPU-only machines."""
+    auto = anemll (ANE) > GPU torch (CUDA/MPS) > CPU onnx (int8) > CPU torch.
+    anemll / onnx fail hard when explicitly requested without their bundle."""
     b = os.getenv("EMBEDDINGGEMMA_BACKEND", "auto").lower()
     if b in ("", "auto"):
         return "auto"
@@ -289,15 +287,6 @@ def resolve_backend() -> str:
                 "run: python scripts/export_onnx.py"
             )
         return "onnx"
-    if b == "anemll":
-        from anemll_embedder import bundle_available
-
-        if not bundle_available():
-            raise SystemExit(
-                "[error] EMBEDDINGGEMMA_BACKEND=anemll but no bundle — "
-                "see scripts/anemll_embedder.py docstring for setup"
-            )
-        return "anemll"
     return "torch"
 
 
@@ -323,23 +312,24 @@ def load_model(dim: int) -> "SentenceTransformer":
             except Exception as e:
                 print(f"[warn] anemll backend failed ({e}); falling back to torch")
 
-    if backend == "onnx":
-        from onnx_embedder import OnnxEmbedder
-
-        try:
-            model = OnnxEmbedder()
-            probe = model.encode(
-                ["probe"], prompt_name="Document", truncate_dim=dim,
-                normalize_embeddings=True, batch_size=1,
-            )
-            if np.isfinite(probe).all():
-                print(f"[model] backend=onnx int8 ep={model.provider}")
-                return model
-            print("[warn] onnx int8 non-finite probe; falling back to torch")
-        except Exception as e:
-            print(f"[warn] onnx backend failed ({e}); falling back to torch")
-
     device = resolve_device()
+
+    if backend == "onnx" or (backend == "auto" and device == "cpu"):
+        from onnx_embedder import OnnxEmbedder, bundle_available
+
+        if bundle_available():
+            try:
+                model = OnnxEmbedder()
+                probe = model.encode(
+                    ["probe"], prompt_name="Document", truncate_dim=dim,
+                    normalize_embeddings=True, batch_size=1,
+                )
+                if np.isfinite(probe).all():
+                    print(f"[model] backend=onnx int8 ep={model.provider}")
+                    return model
+                print("[warn] onnx int8 non-finite probe; falling back to torch")
+            except Exception as e:
+                print(f"[warn] onnx backend failed ({e}); falling back to torch")
 
     def build(dev: str, dtype) -> "SentenceTransformer":
         from quiet_logs import silence_import_warnings

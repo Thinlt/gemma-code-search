@@ -157,8 +157,8 @@ project only gets its own `.code_index/`):
 
 ```bash
 cd gemma-code-search
-./install.sh                 # uv sync → scripts/.venv + code-search on PATH
-./install.sh --skills-global # additionally register for all harnesses globally
+./install.sh                  # uv sync + auto-provision fastest backend (ANE/MPS/CUDA/ONNX) + code-search on PATH
+./install.sh --skills-global  # additionally register for all harnesses globally
 ./install.sh --project <repo> # instead register inside one repo (per-project)
 ```
 
@@ -184,14 +184,14 @@ code-search "test query"
 
 ### Optional: int8 ONNX backend (CPU-only machines)
 
-The default backend is **torch** (GPU when available). An int8-quantized ONNX replica of the same pipeline exists for machines without a usable GPU — it uses less RAM and no torch dependency at search time:
+On CPU-only machines, `./install.sh` auto-provisions an int8-quantized ONNX replica (falling back to PyTorch CPU on failure). To export it manually:
 
 ```bash
 uv sync --extra onnx && uv run --project scripts python scripts/export_onnx.py  # export → quantize → validate vs fp32 (gates: mean cos ≥ 0.97)
 EMBEDDINGGEMMA_BACKEND=onnx code-search "query"
 ```
 
-Measured on M2 Pro: int8 ONNX (CPU EP) is ~2.5x **slower** than torch fp32 on MPS — keep the torch default on GPU machines. The bundle lands in `models/embeddinggemma2-int8/` (gitignored) and activates only via `EMBEDDINGGEMMA_BACKEND=onnx`.
+Measured on M2 Pro: int8 ONNX (CPU EP) is ~2.5x **slower** than torch fp32 on MPS — `auto` skips it on GPU/ANE machines and uses it only on CPU-only machines. The bundle lands in `models/embeddinggemma2-int8/` (gitignored).
 
 ## Environment (optional)
 
@@ -205,7 +205,7 @@ Measured on M2 Pro: int8 ONNX (CPU EP) is ~2.5x **slower** than torch fp32 on MP
 | `EMBEDDINGGEMMA_BATCH_SIZE` | `4` | Embed batch size (measured fastest on M2 Pro under load; try `8`/`16` when the machine is idle) |
 | `EMBEDDINGGEMMA_DTYPE` | `auto` | `fp32` / `bf16` / `fp16`; auto = bf16 on CUDA, fp32 on MPS/cpu (measured: bf16 slower via Metal, fp16 gives NaN on Gemma) |
 | `EMBEDDINGGEMMA_DEVICE` | `auto` | `cpu` / `mps` / `cuda`; auto = GPU if available, CPU fallback |
-| `EMBEDDINGGEMMA_BACKEND` | `torch` | `torch` / `onnx` — onnx needs the exported int8 bundle (see Setup); torch measured faster on GPU machines |
+| `EMBEDDINGGEMMA_BACKEND` | `auto` | `auto` (`anemll` ANE > GPU `torch` > CPU `onnx` > CPU `torch`), or force `anemll` / `torch` / `onnx` |
 | `EMBEDDINGGEMMA_ONNX_EP` | `auto` | ONNX execution provider; default CPU EP (CoreML partitions this graph heavily — set `coreml` only after measuring) |
 | `EMBEDDINGGEMMA_MAX_PER_FILE` | `2` | Max chunks per file in top-k (0 = off); keeps one matching file from flooding results |
 | `EMBEDDINGGEMMA_IDLE_SEC` | `900` | Daemon idle unload |

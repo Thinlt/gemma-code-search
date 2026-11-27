@@ -103,7 +103,23 @@ def load_model():
         elif backend == "anemll":
             log("[warn] EMBEDDINGGEMMA_BACKEND=anemll but no bundle; using torch (see anemll_embedder.py docstring)")
 
-    if backend == "onnx":
+    # detect preferred PyTorch device early so `auto` only tries CPU ONNX on
+    # CPU-only machines (on CUDA/MPS machines torch is faster than CPU ONNX)
+    device_env = os.getenv("EMBEDDINGGEMMA_DEVICE", "auto").lower()
+    if device_env not in ("auto", ""):
+        device_type = device_env
+    else:
+        try:
+            if torch.cuda.is_available():
+                device_type = "cuda"
+            elif torch.backends.mps.is_available():
+                device_type = "mps"
+            else:
+                device_type = "cpu"
+        except Exception:
+            device_type = "cpu"
+
+    if backend == "onnx" or (backend == "auto" and device_type == "cpu"):
         from onnx_embedder import OnnxEmbedder, bundle_available
 
         if bundle_available():
@@ -120,7 +136,7 @@ def load_model():
                 log("[warn] onnx int8 non-finite probe; using torch")
             except Exception as e:
                 log(f"[warn] onnx backend failed ({e}); using torch")
-        else:
+        elif backend == "onnx":
             log("[warn] EMBEDDINGGEMMA_BACKEND=onnx but no bundle; using torch (run scripts/export_onnx.py)")
 
     def build(dtype) -> "SentenceTransformer":
@@ -130,7 +146,7 @@ def load_model():
             config_kwargs={"vision_config": None, "audio_config": None},
         )
 
-    def resolve_dtype(device_type: str):
+    def resolve_dtype(dev: str):
         d = os.getenv("EMBEDDINGGEMMA_DTYPE", "auto").lower()
         if d in ("fp32", "float32", "float"):
             return torch.float32
@@ -139,20 +155,9 @@ def load_model():
         if d in ("fp16", "float16", "half"):
             return torch.float16
         # measured on M2 Pro/MPS: bf16 ~18% slower through Metal, fp16 non-finite
-        if device_type == "cuda":
+        if dev == "cuda":
             return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
         return torch.float32
-
-    # sentence-transformers auto-selects cuda > mps > cpu
-    try:
-        if torch.cuda.is_available():
-            device_type = "cuda"
-        elif torch.backends.mps.is_available():
-            device_type = "mps"
-        else:
-            device_type = "cpu"
-    except Exception:
-        device_type = "cpu"
 
     dtype = resolve_dtype(device_type)
     _model = build(dtype)

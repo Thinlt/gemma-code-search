@@ -20,6 +20,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -31,10 +32,23 @@ import numpy as np
 BUNDLE_DIR = Path(__file__).resolve().parent.parent / "models" / "embeddinggemma2-ane"
 TOWER_DIR = BUNDLE_DIR / "text_embeds_s320.aimodel"
 HOST_DIR = BUNDLE_DIR / "host"
+WORKER_SCRIPT = Path(__file__).resolve().parent / "anemll_worker.py"
 SEQ_LEN = 320           # package contract: inputs_embeds [1, 320, 512] fp16
 HIDDEN = 512
 EMBED_SCALE = HIDDEN ** 0.5  # Gemma scales token rows by sqrt(hidden)
 EMBED_WEIGHT_KEY = "embed_tokens.weight"
+_FP16_MAX = 65504.0
+
+
+def _parse_recycle_every() -> int:
+    raw = os.getenv("EMBEDDINGGEMMA_ANE_RECYCLE_EVERY", "2000").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 2000
+
+
+DEFAULT_RECYCLE_EVERY = _parse_recycle_every()
 
 
 def _coreai_python() -> Path:
@@ -101,12 +115,30 @@ def _explain(error: str) -> str:
     return error
 
 
+def _reap(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
 class AnemllEmbedder:
     """SentenceTransformer-compatible encode() over the ANE Core AI tower."""
 
     encoder_tag = "anemll-ane"
 
-    def __init__(self, bundle_dir=None):
+    def __init__(self, bundle_dir=None, recycle_every: int | None = None):
         from transformers import AutoTokenizer
 
         host = Path(bundle_dir) / "host" if bundle_dir else HOST_DIR
@@ -120,6 +152,14 @@ class AnemllEmbedder:
         self._lock = threading.Lock()
         self._tmp = tempfile.TemporaryDirectory(prefix="anemll-skill-")
         self._seq = 0
+        self._worker_gen = 0
+        self._stderr_path: Path | None = None
+        self._stderr_file = None
+        self._proc: subprocess.Popen | None = None
+        self._recycle_every = max(
+            0, DEFAULT_RECYCLE_EVERY if recycle_every is None else int(recycle_every)
+        )
+        self._embedded_since_load = 0
 
         st = _parse_safetensors(host / "embed_tokens.safetensors")
         info = st["header"][EMBED_WEIGHT_KEY]
@@ -146,15 +186,67 @@ class AnemllEmbedder:
         self.provider = f"coreai:{compute}:{self.placement}"
 
     # ---- worker IPC ------------------------------------------------------
+    def _close_stderr(self) -> None:
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.flush()
+                self._stderr_file.close()
+            except Exception:
+                pass
+            self._stderr_file = None
+
+    def _tail_stderr(self, max_chars: int = 2000) -> str:
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.flush()
+            except Exception:
+                pass
+        if self._stderr_path is None or not self._stderr_path.is_file():
+            return ""
+        try:
+            data = self._stderr_path.read_bytes()
+        except OSError:
+            return ""
+        if len(data) > max_chars * 4:
+            data = data[-(max_chars * 4) :]
+        return data.decode("utf-8", errors="replace").strip()[-max_chars:]
+
     def _spawn(self) -> subprocess.Popen:
+        self._close_stderr()
+        if self._stderr_path is not None:
+            self._stderr_path.unlink(missing_ok=True)
+        self._worker_gen += 1
+        self._stderr_path = Path(self._tmp.name) / f"worker_{self._worker_gen}.stderr.log"
+        self._stderr_file = open(self._stderr_path, "wb")
         return subprocess.Popen(
-            [str(_coreai_python()), str(Path(__file__).resolve().parent / "anemll_worker.py")],
+            [str(_coreai_python()), str(WORKER_SCRIPT)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,  # worker logs are chatty; failures come back as replies
+            stderr=self._stderr_file,
             text=True,
             bufsize=1,
         )
+
+    def _shutdown_worker(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                self._proc = proc
+                self._request({"cmd": "shutdown"}, _retry=False)
+            except Exception:
+                pass
+            finally:
+                self._proc = None
+        _reap(proc)
+        self._close_stderr()
+
+    def _recycle(self) -> None:
+        """Recycle the Core AI worker to release accumulated ANE/IOSurface state."""
+        self._shutdown_worker()
+        self._proc = self._spawn()
+        self._request(self._load_payload, _retry=False)
+        self._embedded_since_load = 0
 
     def _recover(self) -> None:
         """Replace a dead worker and reload the tower into it.
@@ -165,10 +257,12 @@ class AnemllEmbedder:
         `_encode_batch` still needs it for the retried request.
         """
         old = self._proc
+        self._proc = None
+        _reap(old)
+        self._close_stderr()
         self._proc = self._spawn()
-        if old is not None and old.poll() is None:
-            old.terminate()
         self._request(self._load_payload, _retry=False)
+        self._embedded_since_load = 0
 
     def _request(self, payload: dict, _retry: bool = True) -> dict:
         proc = self._proc
@@ -179,16 +273,28 @@ class AnemllEmbedder:
             # only mid-session commands are worth recovering: re-issuing a failed
             # `load` would just hit the same wall (e.g. ANE out of memory), and
             # recovering a `shutdown` would spin up a worker purely to kill it
+            rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=1)
+                except Exception:
+                    rc = None
+            tail = self._tail_stderr()
+            detail = f"{msg} (rc={rc})" + (f": {tail}" if tail else "")
             if _retry and payload.get("cmd") not in ("load", "shutdown"):
+                print(f"[anemll] {detail} — respawning worker", file=sys.stderr, flush=True)
                 self._recover()
                 return self._request(payload, _retry=False)
-            raise RuntimeError(msg)
+            raise RuntimeError(_explain(detail))
 
         # make sure the process is still alive
         if proc.poll() is not None:
             return recover_or_raise("coreai worker process died")
-        proc.stdin.write(json.dumps(payload) + "\n")
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            return recover_or_raise("coreai worker broken pipe")
         line = proc.stdout.readline()
         if not line:
             # empty reply = worker died without answering
@@ -200,12 +306,7 @@ class AnemllEmbedder:
 
     def close(self) -> None:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                try:
-                    self._request({"cmd": "shutdown"})
-                except Exception:
-                    self._proc.terminate()
-            self._proc = None
+            self._shutdown_worker()
             self._tmp.cleanup()
 
     # ---- encode ----------------------------------------------------------
@@ -227,9 +328,11 @@ class AnemllEmbedder:
             out: List[np.ndarray] = []
             bs = max(1, batch_size)
             for i in range(0, len(texts), bs):
-                out.append(self._encode_batch(
-                    [prompt + t for t in texts[i : i + bs]] if prompt else texts[i : i + bs]
-                ))
+                if self._recycle_every > 0 and self._embedded_since_load >= self._recycle_every:
+                    self._recycle()
+                batch = [prompt + t for t in texts[i : i + bs]] if prompt else texts[i : i + bs]
+                out.append(self._encode_batch(batch))
+                self._embedded_since_load += len(batch)
         emb = np.concatenate(out, axis=0)[:, : (truncate_dim or self.dim)].astype(np.float32)
         if normalize_embeddings:
             emb = emb / np.clip(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12, None)
@@ -247,11 +350,20 @@ class AnemllEmbedder:
         n = len(texts)
         embeds = np.zeros((n, SEQ_LEN, HIDDEN), dtype=np.float16)
         mask = np.zeros((n, SEQ_LEN), dtype=np.float16)
+        max_id = self._table.shape[0] - 1
         for row, (ids, m) in enumerate(zip(ids_list, masks_list)):
-            # token lookup + Gemma sqrt(hidden) scale; scale in fp32 so the
-            # fp16 cast happens at the same point as the upstream host path
-            embeds[row, : len(ids)] = (self._table[ids].astype(np.float32) * EMBED_SCALE).astype(np.float16)
-            mask[row, : len(m)] = m.astype(np.float16)
+            if len(ids) > 0:
+                safe_ids = np.clip(ids, 0, max_id)
+                # token lookup + Gemma sqrt(hidden) scale; sanitize non-finite or
+                # overflowing rows before passing fp16 tensors to Core AI
+                scaled = self._table[safe_ids].astype(np.float32) * EMBED_SCALE
+                scaled = np.nan_to_num(scaled, nan=0.0, posinf=_FP16_MAX, neginf=-_FP16_MAX)
+                embeds[row, : len(safe_ids)] = np.clip(scaled, -_FP16_MAX, _FP16_MAX).astype(np.float16)
+            if len(m) > 0:
+                mask[row, : len(m)] = np.where(m > 0, 1.0, 0.0).astype(np.float16)
+            # Core AI expects at least one active mask position (matches warmup feed)
+            if not np.any(mask[row] > 0):
+                mask[row, 0] = np.float16(1.0)
 
         self._seq += 1
         folder = Path(self._tmp.name)

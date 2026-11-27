@@ -49,12 +49,23 @@ The first run downloads the EmbeddingGemma-2 weights from Hugging Face (a few GB
 git clone https://github.com/Thinlt/gemma-code-search.git
 cd gemma-code-search
 
-./install.sh                  # uv sync + the `code-search` command on PATH
+./install.sh                  # uv sync + fastest backend for your hardware + `code-search` on PATH
 ./install.sh --skills-global  # + register the skill for every known agent (recommended)
 ./install.sh --project <repo> # …or register inside a single repository
 ```
 
-See `./install.sh --help` for per-agent registration (`--agent claude,cursor,opencode,…`).
+By default (`--backend auto`), `./install.sh` detects your hardware and provisions the fastest
+supported backend automatically:
+
+| Platform / Hardware | Provisioned backend | Fallback |
+|---|---|---|
+| Apple Silicon (`arm64`), **macOS 27+** | **ANE** (`anemll` Core AI, `coreai-venv` + text tower) | PyTorch (`mps`) |
+| Apple Silicon (`arm64`), **macOS < 27** | **PyTorch (`mps`)** | PyTorch (`cpu`) |
+| Linux / NVIDIA GPU (`cuda`) | **PyTorch (`cuda`)** | PyTorch (`cpu`) |
+| CPU-only machine | **ONNX int8** (`models/embeddinggemma2-int8/`) | PyTorch (`cpu`) |
+
+Pass `--backend torch`, `--backend ane`, or `--backend onnx` to `./install.sh` to force a specific
+backend setup. See `./install.sh --help` for per-agent registration (`--agent claude,cursor,opencode,…`).
 
 Then, in any git repository:
 
@@ -130,6 +141,84 @@ code-search daemon --stop
 The daemon idle-unloads after `EMBEDDINGGEMMA_IDLE_SEC` (default `900`). Every environment
 variable is documented in [SKILL.md](SKILL.md#environment-optional).
 
+## Apple Neural Engine (ANE) backend (optional)
+
+On Apple Silicon Macs running **macOS 27+**, `./install.sh` provisions this backend automatically
+(or pass `./install.sh --backend ane` to require it). At runtime, `EMBEDDINGGEMMA_BACKEND` defaults
+to `auto`: it uses **ANEMLL / Apple Core AI** (`anemll`) when the ANE bundle and Core AI runtime
+are installed, otherwise GPU PyTorch (`mps` / `cuda`), or int8 ONNX / PyTorch on CPU-only machines.
+
+### Requirements
+
+- **Apple Silicon Mac** (`arm64`)
+- **macOS 27+** (older Core AI builds such as macOS 26 return all-zero vectors and automatically
+  fall back to PyTorch)
+- **Python 3.13** (managed automatically by `uv` when running `./install.sh`, or installed separately
+  from the main `scripts/.venv` Python 3.12 environment, e.g. `brew install python@3.13`)
+
+### Manual setup (if you skipped auto-provisioning or want a custom setup)
+
+From the `gemma-code-search` repository root:
+
+1. **Create the isolated Core AI Python 3.13 environment:**
+
+   ```bash
+   python3.13 -m venv models/embeddinggemma2-ane/coreai-venv
+   models/embeddinggemma2-ane/coreai-venv/bin/pip install coreai-core==1.0.0b2 numpy
+   ```
+
+2. **Download the ANE text tower and host files (~596 MB)** from
+   [`anemll/anemll-embeddinggemma-2-ane`](https://huggingface.co/anemll/anemll-embeddinggemma-2-ane)
+   (this fetches only `host/*` and `text_embeds_s320/*`, skipping `vision_s280/` and `audio_s280/`),
+   then move `text_embeds_s320.aimodel` to the bundle root:
+
+   ```bash
+   scripts/.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('anemll/anemll-embeddinggemma-2-ane', local_dir='models/embeddinggemma2-ane', allow_patterns=['host/*', 'text_embeds_s320/*', 'LICENSE', 'NOTICE', 'README.md', 'config.json', 'towers.yaml'])"
+   mv models/embeddinggemma2-ane/text_embeds_s320/text_embeds_s320.aimodel models/embeddinggemma2-ane/text_embeds_s320.aimodel
+   rmdir models/embeddinggemma2-ane/text_embeds_s320
+   ```
+
+   Expected files under `models/embeddinggemma2-ane/` (already gitignored via `models/`):
+
+   - `coreai-venv/bin/python`
+   - `text_embeds_s320.aimodel/main.mlirb`
+   - `host/embed_tokens.safetensors`
+   - `host/tokenizer.json`
+   - `host/config_sentence_transformers.json`
+
+### Switching & verification
+
+If you previously indexed or ran the daemon with PyTorch (`mps`), stop the daemon so it reloads
+with the ANE backend and rebuild the repository index to avoid encoder mismatches:
+
+```bash
+code-search daemon --stop
+code-search index --force
+```
+
+Verify that ANE is active:
+
+- `code-search index --force` prints `[model] backend=anemll coreai placement=...` (e.g.
+  `fullyOnANE`, or `unknown` depending on the `coreai-core` build) followed by `Model ready on anemll`.
+- `.code_index/meta.json` records `"encoder": "embeddinggemma-2:anemll-ane:512"` (reflecting your
+  active `--dim` / `TRUNCATE_DIM`).
+- Running `code-search "your query"` returns results with no `_encoder mismatch_` warning.
+
+### ANE options & notes
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `EMBEDDINGGEMMA_BACKEND` | `auto` | `auto` (uses `anemll` if installed, else `torch`), `anemll` (fail if bundle missing), `torch`, or `onnx` |
+| `EMBEDDINGGEMMA_ANE_PYTHON` | *(auto-discovered)* | Override path to the Python 3.13 Core AI interpreter (`models/embeddinggemma2-ane/coreai-venv/bin/python` or `~/.anemll-embeddings/coreai-venv/bin/python`) |
+| `EMBEDDINGGEMMA_ANE_COMPUTE` | `ane` | `ane` (Apple Neural Engine) or `cpu` (run the Core AI tower on CPU) |
+| `EMBEDDINGGEMMA_ANE_RECYCLE_EVERY` | `2000` | Periodically recycle the Core AI worker after N chunks to release ANE/IOSurface state (`0` = off) |
+
+- **Fixed 320-token window:** the ANE tower runs with a fixed `320`-token input contract
+  (`TOKEN_LIMIT = 320` in `scripts/chunker.py` keeps indexed chunks within this limit).
+- **Memory pressure (`GenericObjCError` / `no memory`):** mapping the program onto the Neural Engine
+  requires free RAM. Close memory-heavy apps and retry, or fall back temporarily with
+  `EMBEDDINGGEMMA_ANE_COMPUTE=cpu` or `EMBEDDINGGEMMA_BACKEND=torch`.
+
 ## Repository layout
 
 ```text
@@ -162,7 +251,7 @@ variable is documented in [SKILL.md](SKILL.md#environment-optional).
 **`error: gemma-code-search not found`** — set `EMBEDDINGGEMMA_HOME` to the clone directory,
 or re-run `./install.sh`.
 
-**`_encoder mismatch_` warning** — the index was built with a different backend (torch vs ONNX int8).
+**`_encoder mismatch_` warning** — the index was built with a different backend (torch vs ANE vs ONNX int8).
 Rebuild with `code-search index --force`.
 
 **`[error] … full rebuild first`** — the chunk text format changed after an update. Run
